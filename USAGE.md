@@ -22,13 +22,13 @@ Next, add a `fallbackDependencies` entry to your `package.json` alongside your `
 
 ## API
 
-- `dir` *[String]*: What directory to deposit fallback-dependencies into. Default: `fallback_dependencies`.
+- `dir` *[String]*: What directory to deposit fallback-dependencies into, relative to your app. Default: `fallback_dependencies`.
 - `repos` *[Object of Arrays of Strings]*: A list of dependencies similar to the `dependencies` field in package.json, but instead of supplying one [npm package spec](https://docs.npmjs.com/cli/v11/using-npm/package-spec) for where to fetch it, you supply an array of specs of possible locations to fetch it from. This script will attempt to fetch it from the first location, then if that fails will fallback to the second possible place to get it from, and so on until it runs out of places to try. See configuration docs for the spec forms that are supported. Default: `{}`.
 - `reposFile` *[String]*: Relative path to a JSON file that contains a list of repos formatted the same as the `repos` entry. If both `repos` and `reposFile` are supplied, the two lists will be merged. Default: `{}`.
 - `preferredWildcard` *[String]*: Domain to move up to the top of the list of fallback-dependencies to try regardless of the order specified in the app's config. Must match a string in the spec list. Default: `undefined`.
 - `rerunNpmCi` *[Boolean]*: Option to run `npm ci` on clones even if they already exist. Default: `false`.
 - `npmCiArgs` *[String or Array of Strings]*: Additional arguments to pass to `npm ci` command. Default: `undefined`.
-- `removeStaleDirectories` *[Boolean]*: Removes stale directories from dependency target folder. Default: `false`.
+- `removeStaleDirectories` *[Boolean]*: Removes stale directories from dependency target folder. Directories declared by either `fallbackDependencies` or `fallbackDevDependencies` are kept when the two share a folder, and so is any git clone holding work that exists nowhere else. Default: `false`.
 - `skipPrepare` *[Boolean]*: Skips running the `prepare` script of a git fallback-dependency, which npm would otherwise run to build it. Default: `false`.
 
 Example of `reposFile` usage:

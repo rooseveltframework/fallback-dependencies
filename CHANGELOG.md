@@ -1,3 +1,20 @@
+## 2.0.5
+
+- Fixed a bug which caused `npm ci`, `npm install`, or `prepare` build on a fallback-dependency to log the failure but return a 0 exit code. Now it fails the run with a non-zero exit code once every other fallback-dependency has been processed.
+- Fixed `removeStaleDirectories` deleting every `fallbackDevDependencies` clone when both lists deposit into the same folder.
+- Fixed re-cloning destroying local work.
+- Fixed a failure inside an existing clone, such as a checkout blocked by uncommitted changes, moving on to the next fallback and repointing the clone's remote at it.
+- Fixed a clone being moved off a local branch of your own that isn't tracking a remote branch. The clone is now left on it.
+- Fixed npm's package cache not being shared. The cache folder npm is configured with was used as the content cache itself, so a second cache was built beside npm's.
+- Fixed a clone's remote not being repointed when the new url was a prefix of the old one, or appeared anywhere else in the clone's git config.
+- Fixed fallback-dependencies being placed relative to wherever the script was started rather than inside the app.
+- Fixed `FALLBACK_DEPENDENCIES_*` on/off environment variables treating `false` as on.
+- Fixed more concurrent ssh connections than intended being opened while resolving git specs.
+- Fixed an extracted registry package possibly not matching the version that was checked, and a different package of the same version being treated as already installed.
+- Improved error output for failed git commands, which no longer prints a stack trace.
+- Changed `npm` to be run without a shell where possible, avoiding a Node.js deprecation warning.
+- Updated dependencies.
+
 ## 2.0.4
 
 - Improved up-to-date detection performance by resolving specs and inspecting existing targets concurrently across dependencies instead of one at a time, while still applying any needed updates, clones, and `npm ci` runs in declared order.

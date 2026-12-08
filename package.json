@@ -1,6 +1,7 @@
 {
   "name": "fallback-dependencies",
   "description": "📦 Add git repo dependencies to your Node.js app from a cascading list of fallback locations.",
+  "version": "2.0.5",
   "author": "Roosevelt Framework Team <rooseveltframework@gmail.com>",
   "contributors": [
     {
@@ -8,7 +9,25 @@
       "url": "https://github.com/rooseveltframework/fallback-dependencies/graphs/contributors"
     }
   ],
-  "version": "2.0.4",
+  "license": "CC-BY-4.0",
+  "homepage": "https://rooseveltframework.org/docs/fallback-dependencies/latest",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rooseveltframework/fallback-dependencies.git"
+  },
+  "funding": "https://www.paypal.com/donate/?hosted_button_id=2L2X8GRXZCGJ6",
+  "keywords": [
+    "dependencies",
+    "git dependencies",
+    "fallback",
+    "mirror",
+    "npm",
+    "git",
+    "install",
+    "postinstall",
+    "roosevelt"
+  ],
+  "main": "fallback-dependencies.js",
   "files": [
     "fallback-dependencies.js",
     "CHANGELOG.md",
@@ -16,31 +35,22 @@
     "README.md",
     "USAGE.md"
   ],
-  "homepage": "https://rooseveltframework.org/docs/fallback-dependencies/latest",
-  "license": "CC-BY-4.0",
-  "main": "fallback-dependencies.js",
   "engines": {
     "node": ">=22.20.0"
   },
   "dependencies": {
     "npm-package-arg": "14.0.0",
-    "pacote": "22.0.1",
-    "roosevelt-logger": "2.0.0"
+    "pacote": "22.0.2",
+    "roosevelt-logger": "2.0.1"
   },
   "devDependencies": {
     "standard": "17.1.2"
   },
   "scripts": {
-    "coverage": "node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \"test/**/*.test.js\"",
     "lint": "standard",
     "lint-fix": "standard --fix",
     "test": "node --test \"test/**/*.test.js\"",
-    "test-debug": "node --inspect-brk --test \"test/**/*.test.js\""
-  },
-  "repository": {
-    "type": "git",
-    "url": "git://github.com/rooseveltframework/fallback-dependencies.git"
-  },
-  "keywords": [],
-  "funding": "https://www.paypal.com/donate/?hosted_button_id=2L2X8GRXZCGJ6"
+    "test-debug": "node --inspect-brk --test \"test/**/*.test.js\"",
+    "coverage": "node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \"test/**/*.test.js\""
+  }
 }
