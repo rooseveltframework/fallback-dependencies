@@ -10,6 +10,14 @@ let pkgPath = process.argv[1] // full path of postinstall script being executed,
 pkgPath = pkgPath.split('node_modules')[0] // take only the part preceding node_modules
 const pkg = require(pkgPath + 'package.json') // require the package.json in that folder
 
+const LIST_TYPES = ['fallbackDevDependencies', 'fallbackDependencies']
+
+// a git command that failed; its message is git's own stderr, which is what a user needs to see, so it is logged without a stack trace
+class GitError extends Error {}
+
+// a problem with the existing copy on disk rather than with the fallback being fetched: trying the remaining fallbacks cannot fix it and would only repoint the clone's remote for nothing, so it fails the dependency outright
+class LocalStateError extends Error {}
+
 // read one .npmrc, expanding the ${VAR} references npm supports in its values
 function readNpmrc (file) {
   const config = {}
@@ -56,6 +64,11 @@ function npmConfig () {
     if (config[from] !== undefined) config[to] = config[from]
   }
   if (config.strictSSL !== undefined) config.strictSSL = config.strictSSL !== 'false' && config.strictSSL !== false
+  // npm's cache setting names the folder that holds the content cache rather than the cache itself; npm hands pacote its _cacache subfolder, so do the same or pacote builds a second cache beside npm's instead of sharing it
+  if (config.cache) {
+    const cache = config.cache.startsWith('~/') ? path.join(os.homedir(), config.cache.slice(2)) : config.cache
+    config.cache = path.join(cache, '_cacache')
+  }
   return config
 }
 
@@ -63,19 +76,32 @@ const npmOpts = npmConfig()
 
 const registryTypes = new Set(['version', 'range', 'tag', 'alias', 'remote']) // npm spec types that resolve to a tarball rather than a git repo
 
+// whether an on/off setting is on, letting an environment variable override the package.json value; "false", "0", "no" and "off" read as off so that setting one of these variables to false does what it says
+function settingEnabled (envName, configValue) {
+  const value = process.env[envName]
+  if (value !== undefined && value !== '') return !/^(?:false|0|no|off)$/i.test(value.trim())
+  return Boolean(configValue)
+}
+
+function gitFailure (args, result) {
+  if (result.error) return new GitError(`git ${args[0]} could not be run: ${result.error.message}`)
+  const stderr = result.stderr ? result.stderr.toString().trim() : ''
+  return new GitError(stderr || `git ${args[0]} exited with code ${result.status}`)
+}
+
 // run a git command, returning its trimmed stdout and throwing its stderr if it fails
 function git (args, cwd) {
   const result = spawnSync('git', args, {
     shell: false,
     cwd
   })
-  if (result.status !== 0) throw result.stderr.toString()
+  if (result.status !== 0) throw gitFailure(args, result)
   return result.stdout.toString().trim()
 }
 
 // trimmed stdout of a git command, or null when it fails, for lookups where failure is an answer rather than an error
-function gitOrNull (args, cwd) {
-  const result = spawnSync('git', args, { shell: false, cwd })
+function gitOrNull (args, cwd, input) {
+  const result = spawnSync('git', args, { shell: false, cwd, input })
   return result.status === 0 ? result.stdout.toString().trim() : null
 }
 
@@ -93,7 +119,7 @@ function gitAsync (args, cwd) {
     child.stderr.on('data', chunk => { stderr += chunk })
     child.on('error', reject)
     child.on('close', code => {
-      if (code !== 0) reject(stderr)
+      if (code !== 0) reject(new GitError(stderr.trim() || `git ${args[0]} exited with code ${code}`))
       else resolve(stdout.trim())
     })
   })
@@ -107,6 +133,35 @@ async function gitOrNullAsync (args, cwd) {
   }
 }
 
+// the url a remote is configured with, exactly as written, so it can be compared for equality rather than searched for in the config file
+function remoteUrl (dir, remote) {
+  return gitOrNull(['config', '--get', `remote.${remote}.url`], dir)
+}
+
+// every commit a remote-tracking ref points at right now, captured before a fetch moves them
+function remoteTrackingCommits (dir) {
+  const out = gitOrNull(['for-each-ref', '--format=%(objectname)', 'refs/remotes'], dir)
+  return out ? out.split('\n').filter(Boolean) : []
+}
+
+// what deleting an existing clone would destroy that cannot be fetched again: changes to tracked files, stashes, and commits that no remote-tracking ref points at
+//
+// knownRemoteCommits are remote-tracking ref values from before a fetch moved them, so history the clone only ever got from a remote, including history the remote has since rewritten, is not mistaken for local work; untracked files are not counted, because build output and installed dependencies are untracked and would otherwise pin every clone in place forever
+function localWork (dir, knownRemoteCommits = []) {
+  const work = []
+  if (gitOrNull(['status', '--porcelain', '--untracked-files=no'], dir)) work.push('uncommitted changes')
+  if (gitOrNull(['rev-parse', '--verify', '--quiet', 'refs/stash'], dir) !== null) work.push('stashed changes')
+  const tips = ['--branches']
+  if (gitOrNull(['rev-parse', '--verify', '--quiet', 'HEAD'], dir) !== null) tips.unshift('HEAD') // HEAD as well, for commits made while detached
+  const exclusions = knownRemoteCommits.map(commit => '^' + commit).join('\n') + '\n' // passed on stdin because a clone can have more refs than a command line holds
+  if (gitOrNull(['rev-list', '-n', '1', ...tips, '--not', '--remotes', '--stdin'], dir, exclusions)) work.push('commits that are not on any remote')
+  return work
+}
+
+function listOf (items) {
+  return items.length < 2 ? items.join('') : items.slice(0, -1).join(', ') + ' and ' + items[items.length - 1]
+}
+
 const DEFAULT_CONCURRENCY = 24 // max dependencies to probe/resolve concurrently
 const SSH_CONCURRENCY = 6 // cap concurrent ssh handshakes below OpenSSH's default MaxStartups (10:30:60)
 const shortShaRe = /^[0-9a-f]{4,39}$/i
@@ -114,17 +169,19 @@ const shortShaRe = /^[0-9a-f]{4,39}$/i
 const hostUnreachableRe = /Could not resolve host|Could(?: not|n't) connect to server|Name or service not known|nodename nor servname provided|No address associated with hostname|Connection refused|Network is unreachable|No route to host|ENOTFOUND|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH/i
 
 // simple async semaphore for bounding concurrent ssh probes
+//
+// a finishing task hands its slot straight to the next waiter rather than freeing it, so a caller arriving before the waiter wakes cannot take the slot too and push the count over the limit
 function createSemaphore (limit) {
   let active = 0
   const queue = []
   return async function run (fn) {
-    if (active >= limit) await new Promise(resolve => queue.push(resolve))
-    active++
+    if (active < limit) active++
+    else await new Promise(resolve => queue.push(resolve)) // the slot is handed over already counted
     try {
       return await fn()
     } finally {
-      active--
       if (queue.length > 0) queue.shift()()
+      else active--
     }
   }
 }
@@ -156,6 +213,11 @@ function errorMessage (err) {
   if (!err) return ''
   if (typeof err === 'string') return err
   return [err.message, err.stderr, err.code].filter(Boolean).join('\n')
+}
+
+// log an error, leaving off the stack trace for the errors this module raises itself, whose message already says everything useful
+function logError (err) {
+  logger.error(err instanceof GitError || err instanceof LocalStateError ? err.message : err)
 }
 
 // run an async worker over items with bounded concurrency, preserving input order in the returned array
@@ -239,15 +301,14 @@ async function expectedBranchAsync (targetDir, remote, requestedRef, requestedRa
 // read the local git state needed to decide whether targetDir is already up to date, running concurrently with network resolution
 async function inspectLocalGit (targetDir) {
   if (!fs.existsSync(targetDir)) return { exists: false }
-  const configPath = targetDir + '/.git/config'
-  if (!fs.existsSync(configPath)) return { exists: true, isGitRepo: false }
-  const [remoteOut, configText, revOut] = await Promise.all([
+  if (!fs.existsSync(targetDir + '/.git/config')) return { exists: true, isGitRepo: false }
+  const [remoteOut, revOut] = await Promise.all([
     gitOrNullAsync(['remote'], targetDir),
-    fs.promises.readFile(configPath, 'utf8'),
     gitOrNullAsync(['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD'], targetDir)
   ])
   const remote = remoteOut ? remoteOut.split('\n')[0].trim() : ''
-  if (!remote) return { exists: true, isGitRepo: true, remote: null, configText }
+  if (!remote) return { exists: true, isGitRepo: true, remote: null }
+  const url = await gitOrNullAsync(['config', '--get', `remote.${remote}.url`], targetDir)
   let head = null
   let onBranch = null
   if (revOut) {
@@ -255,7 +316,7 @@ async function inspectLocalGit (targetDir) {
     head = sha || null
     onBranch = symref && symref.startsWith('refs/heads/') ? symref.slice('refs/heads/'.length) : null
   }
-  return { exists: true, isGitRepo: true, remote, configText, head, onBranch }
+  return { exists: true, isGitRepo: true, remote, url, head, onBranch }
 }
 
 // a short commit id is not in ls-remote, so pacote would otherwise clone the entire repo into a temp dir just to expand it; skip that when the existing clone is already detached on that exact commit
@@ -263,7 +324,7 @@ async function matchesLocalShortSha (parsed, targetDir, local) {
   const ref = parsed.gitCommittish
   if (!ref || parsed.gitRange || !shortShaRe.test(ref)) return false
   if (!local.exists || !local.isGitRepo || !local.remote || !local.head || local.onBranch !== null) return false
-  if (!parsed.fetchSpec || !local.configText.includes(parsed.fetchSpec)) return false
+  if (!parsed.fetchSpec || local.url !== parsed.fetchSpec) return false
   if (!local.head.toLowerCase().startsWith(ref.toLowerCase())) return false
   const [asBranch, asTag] = await Promise.all([
     gitOrNullAsync(['show-ref', '--verify', `refs/remotes/${local.remote}/${ref}`], targetDir),
@@ -272,9 +333,15 @@ async function matchesLocalShortSha (parsed, targetDir, local) {
   return asBranch === null && asTag === null
 }
 
+// stop a re-clone that would destroy work which exists only in this clone
+function assertSafeToReclone (targetDir, knownRemoteCommits, reason) {
+  const work = localWork(targetDir, knownRemoteCommits)
+  if (work.length > 0) throw new LocalStateError(`${targetDir} ${reason}, but re-cloning it would destroy its ${listOf(work)}. Reconcile or remove it by hand.`)
+}
+
 // bring an existing clone to the commit the spec resolves to, returning false when nothing needed doing or 'reclone' when the clone cannot get there
 //
-// throws rather than recloning when the clone holds commits that starting over would destroy, because these directories are live working copies people commit in
+// throws rather than recloning when the clone holds work that starting over would destroy, because these directories are live working copies people commit in; a failed fetch is marked as the remote's fault so the next fallback can be tried, and any other failure is about the clone itself
 function updateGitClone (targetDir, url, commit, requestedRef, requestedRange, knownRemote) {
   const remote = knownRemote || git(['remote'], targetDir).split('\n')[0].trim()
   const head = git(['rev-parse', 'HEAD'], targetDir)
@@ -287,12 +354,25 @@ function updateGitClone (targetDir, url, commit, requestedRef, requestedRange, k
     return false
   }
 
-  // what this clone last saw the remote branch pointing at, read before fetching so that local commits can later be told apart from a remote that rewrote its history
-  const lastSynced = wantBranch === null ? null : gitOrNull(['rev-parse', `${remote}/${wantBranch}`], targetDir)
+  // a branch with no upstream was made by hand in this working copy rather than by this module, so switching away from it would pull someone's work out from under them
+  if (onBranch !== null && onBranch !== wantBranch && gitOrNull(['rev-parse', '--abbrev-ref', `${onBranch}@{upstream}`], targetDir) === null) {
+    logger.log(`Leaving ${targetDir} alone because it is checked out on ${onBranch}, a local branch with no upstream. Check out ${wantBranch || requestedRef || commit} there yourself to update it.`)
+    return false
+  }
 
-  git(['fetch', '--all', '--tags', '--force'], targetDir)
+  // what this clone last saw the remote pointing at, read before fetching so that local commits can later be told apart from a remote that rewrote its history
+  const lastSynced = wantBranch === null ? null : gitOrNull(['rev-parse', `${remote}/${wantBranch}`], targetDir)
+  const knownRemoteCommits = remoteTrackingCommits(targetDir)
+
+  try {
+    git(['fetch', '--all', '--tags', '--force'], targetDir)
+  } catch (e) {
+    e.remote = true
+    throw e
+  }
   if (gitOrNull(['cat-file', '-e', `${commit}^{commit}`], targetDir) === null) { // the commit the spec resolves to cannot be obtained at all
     logger.log('Cannot reach ' + commit + ' from ' + url + '.')
+    assertSafeToReclone(targetDir, knownRemoteCommits, `cannot reach ${commit} from ${url}`)
     return 'reclone'
   }
 
@@ -318,11 +398,12 @@ function updateGitClone (targetDir, url, commit, requestedRef, requestedRange, k
     logger.log('Leaving ' + targetDir + ' alone because it has local commits that are ahead of ' + branch + '.')
     return false
   }
-  if (branchHead === lastSynced) { // the clone never moved, so the history it holds came from the remote and there is no local work to lose
+  if (branchHead === lastSynced) { // the branch never moved, so the history it holds came from the remote; anything else that would be lost is checked before starting over
     logger.log(targetDir + ' no longer shares history with ' + branch + ' on ' + url + '.')
+    assertSafeToReclone(targetDir, knownRemoteCommits, `no longer shares history with ${branch} on ${url}`)
     return 'reclone'
   }
-  throw new Error(`${targetDir} has diverged from ${branch} on ${url}. Reconcile or remove it by hand; refusing to re-clone over local commits.`)
+  throw new LocalStateError(`${targetDir} has diverged from ${branch} on ${url}. Reconcile or remove it by hand; refusing to re-clone over local commits.`)
 }
 
 // fetch a git spec into targetDir, returning false if the existing clone was already up to date
@@ -345,12 +426,18 @@ function fetchGitDependency (spec, parsed, targetDir, parentDir, dependency) {
       reClone = true
     } else {
       const remote = remoteOut.split('\n')[0].trim()
-      // a different url is often just another mirror of the same repo, which fallback lists are full of, so repoint the remote and let the update decide whether the history actually matches rather than rebuilding on the url alone
-      if (!fs.readFileSync(targetDir + '/.git/config', 'utf8').includes(url)) {
-        logger.log('Pointing ' + targetDir + ' at ' + url + ' because a different git url was supplied.')
-        git(['remote', 'set-url', remote, url], targetDir)
+      let updated
+      try {
+        // a different url is often just another mirror of the same repo, which fallback lists are full of, so repoint the remote and let the update decide whether the history actually matches rather than rebuilding on the url alone
+        if (remoteUrl(targetDir, remote) !== url) {
+          logger.log('Pointing ' + targetDir + ' at ' + url + ' because a different git url was supplied.')
+          git(['remote', 'set-url', remote, url], targetDir)
+        }
+        updated = updateGitClone(targetDir, url, commit, requestedRef, requestedRange, remote)
+      } catch (e) {
+        if (e.remote || e instanceof LocalStateError) throw e
+        throw new LocalStateError(`Could not update ${targetDir}: ${errorMessage(e)}`)
       }
-      const updated = updateGitClone(targetDir, url, commit, requestedRef, requestedRange, remote)
       if (updated !== 'reclone') return updated
       logger.log('Removing ' + targetDir + '. It will be re-cloned.')
       fs.rmSync(path.resolve(targetDir), { recursive: true, force: true })
@@ -364,7 +451,7 @@ function fetchGitDependency (spec, parsed, targetDir, parentDir, dependency) {
     const defaultBranchOnly = !requestedRef && !requestedRange
     const args = ['clone']
     if (!defaultBranchOnly) args.push('--no-checkout') // avoid checking out a tree we are about to replace
-    args.push(url, dependency)
+    args.push('--', url, dependency) // -- so that nothing in the url can be read as an option
     const output = spawnSync('git', args, {
       shell: false,
       stdio: [0, 1, 2], // display output from git
@@ -393,18 +480,29 @@ function readInstalledPackageJson (targetDir) {
   }
 }
 
+// whether what is extracted in targetDir is the package and version a manifest describes
+function isInstalled (installed, manifest) {
+  return Boolean(installed) && installed.name === manifest.name && installed.version === manifest.version
+}
+
 // extract a registry spec into targetDir using an already-resolved manifest
 async function extractRegistryDependency (spec, manifest, targetDir) {
   if (fs.existsSync(targetDir)) {
     const installed = readInstalledPackageJson(targetDir)
-    if (installed && installed.version === manifest.version) {
+    if (isInstalled(installed, manifest)) {
       logger.log('Already up to date: ' + targetDir + ' is already at version ' + manifest.version + '.')
       return false
+    }
+    // a registry fallback can be reached after a git fallback fails, and the directory may hold a clone someone works in
+    if (fs.existsSync(targetDir + '/.git')) {
+      const work = localWork(targetDir)
+      if (work.length > 0) throw new LocalStateError(`Not replacing ${targetDir} with ${manifest.name}@${manifest.version} from the registry because it is a git clone with ${listOf(work)}. Reconcile or remove it by hand.`)
     }
     fs.rmSync(path.resolve(targetDir), { recursive: true, force: true })
   }
   logger.log('Extracting ' + manifest.name + '@' + manifest.version + ' to ' + targetDir)
-  await pacote.extract(spec.raw, targetDir, npmOpts)
+  // extract exactly the tarball the manifest was resolved to, so a range or tag that moves in the meantime cannot swap in a different version than the one checked above
+  await pacote.extract(spec.raw, targetDir, { ...npmOpts, resolved: manifest._resolved, integrity: manifest._integrity })
   return true
 }
 
@@ -494,7 +592,7 @@ async function probeDependency (entry, deadHosts) {
               skipDeps,
               url: resolved.url,
               remote: local.remote,
-              needsRepoint: !local.configText.includes(resolved.url),
+              needsRepoint: local.url !== resolved.url,
               logs
             }
           }
@@ -532,18 +630,15 @@ async function probeDependency (entry, deadHosts) {
         }
 
         const manifest = await pacote.manifest(spec, npmOpts)
-        if (fs.existsSync(targetDir)) {
-          const installed = readInstalledPackageJson(targetDir)
-          if (installed && installed.version === manifest.version) {
-            return {
-              status: 'upToDate',
-              isGit: false,
-              dependency,
-              targetDir,
-              skipDeps,
-              message: 'Already up to date: ' + targetDir + ' is already at version ' + manifest.version + '.',
-              logs
-            }
+        if (fs.existsSync(targetDir) && isInstalled(readInstalledPackageJson(targetDir), manifest)) {
+          return {
+            status: 'upToDate',
+            isGit: false,
+            dependency,
+            targetDir,
+            skipDeps,
+            message: 'Already up to date: ' + targetDir + ' is already at version ' + manifest.version + '.',
+            logs
           }
         }
 
@@ -571,10 +666,20 @@ async function probeDependency (entry, deadHosts) {
   return { status: 'failed', dependency, targetDir, errors, logs }
 }
 
-// install a fetched dependency's own dependencies, and build it the way npm builds a git dependency
+// how to run npm without a shell where possible
+//
+// npm_execpath names the npm that started this install, which node can run directly; failing that, npm is found on PATH, except on Windows, where npm is a .cmd that only a shell can start, and the shell is handed one command line because passing an argument array alongside shell: true is deprecated
+function npmCommand (args) {
+  const npmCli = process.env.npm_execpath
+  if (npmCli && /npm-cli\.c?js$/.test(npmCli)) return { command: process.execPath, args: [npmCli, ...args], shell: false }
+  if (process.platform !== 'win32') return { command: 'npm', args, shell: false }
+  return { command: ['npm', ...args].join(' '), args: [], shell: true }
+}
+
+// install a fetched dependency's own dependencies, and build it the way npm builds a git dependency, returning false if npm failed
 //
 // npm runs a git dependency's prepare script, installing its devDependencies first because that is where the build toolchain lives; npm ci and npm install both run prepare themselves, so the work here is deciding which command to run and whether devDependencies are needed
-function installDependencies (listType, targetDir, dependency, isGit) {
+function installDependencies (list, targetDir, dependency, isGit) {
   const hasLockfile = fs.existsSync(targetDir + '/package-lock.json')
   let manifest
   try {
@@ -582,77 +687,108 @@ function installDependencies (listType, targetDir, dependency, isGit) {
   } catch {
     manifest = {}
   }
-  const skipPrepare = process.env.FALLBACK_DEPENDENCIES_SKIP_PREPARE || pkg[listType].skipPrepare
+  const skipPrepare = settingEnabled('FALLBACK_DEPENDENCIES_SKIP_PREPARE', list.config.skipPrepare)
   const build = isGit && !skipPrepare && Boolean(manifest.scripts && manifest.scripts.prepare)
-  if (!hasLockfile && !build) return // nothing to install and nothing to build
+  if (!hasLockfile && !build) return true // nothing to install and nothing to build
 
   const args = [hasLockfile ? 'ci' : 'install']
-  if (listType === 'fallbackDependencies' && !build) args.push('--omit=dev') // devDependencies are kept when a build needs them
-  if (process.env.FALLBACK_DEPENDENCIES_NPM_CI_ARGS || pkg[listType].npmCiArgs) { // add specified args to npm ci
-    const npmCiArgs = process.env.FALLBACK_DEPENDENCIES_NPM_CI_ARGS ? process.env.FALLBACK_DEPENDENCIES_NPM_CI_ARGS : pkg[listType].npmCiArgs
+  if (list.listType === 'fallbackDependencies' && !build) args.push('--omit=dev') // devDependencies are kept when a build needs them
+  const npmCiArgs = process.env.FALLBACK_DEPENDENCIES_NPM_CI_ARGS || list.config.npmCiArgs
+  if (npmCiArgs) { // add specified args to npm ci
     if (Array.isArray(npmCiArgs)) args.push(...npmCiArgs)
-    else args.push(...npmCiArgs.split(' '))
+    else args.push(...npmCiArgs.split(/\s+/).filter(Boolean))
   }
   logger.log('Running npm ' + args[0] + ' on ' + targetDir + (build ? ' and building it with its prepare script...' : '...'))
-  const output = spawnSync('npm', args, {
-    env: Object.assign(process.env, {
-      FALLBACK_DEPENDENCIES_INITIATED_COMMAND: true
-    }),
-    shell: true, // necessary to get npm in windows' PATH
+  const npm = npmCommand(args)
+  const output = spawnSync(npm.command, npm.args, {
+    env: { ...process.env, FALLBACK_DEPENDENCIES_INITIATED_COMMAND: 'true' },
+    shell: npm.shell,
     stdio: [0, 1, 2], // display output from npm
     cwd: path.resolve(targetDir)
   })
   if (output.status !== 0) {
-    logger.error(output)
+    if (output.error) logger.error(output.error.message)
     logger.error(`Fatal error: unable to install dependencies for: ${dependency}`)
+    return false
   }
+  return true
+}
+
+// a list's settings, with its repos merged from reposFile and every entry made an array of fallbacks, or null when the list is not declared
+//
+// loaded once per list, so that removing stale directories can see the repos of the other list before that list is processed
+const loadedLists = new Map()
+function loadList (listType) {
+  if (loadedLists.has(listType)) return loadedLists.get(listType)
+  const config = pkg[listType]
+  let list = null
+  if (config && (config.repos || config.reposFile)) { // do nothing if these entries in package.json aren't there
+    let reposFile = {}
+    if (config.reposFile) {
+      try {
+        reposFile = require(path.resolve(pkgPath, config.reposFile))
+      } catch (e) {
+        logger.error(`Could not load ${listType}.reposFile.`)
+        logger.error(e)
+      }
+    }
+    const repos = {}
+    for (const [key, value] of Object.entries({ ...config.repos, ...reposFile })) {
+      repos[key] = Array.isArray(value) ? [...value] : [value] // coerce to an array of one member if given a string
+    }
+    const preferredWildcard = process.env.FALLBACK_DEPENDENCIES_PREFERRED_WILDCARD || config.preferredWildcard
+    if (preferredWildcard) {
+      for (const specs of Object.values(repos)) {
+        const index = specs.findIndex(spec => spec.includes(preferredWildcard))
+        if (index > 0) specs.unshift(...specs.splice(index, 1))
+      }
+    }
+    list = { listType, config, repos, dir: config.dir || 'fallback_dependencies' }
+  }
+  loadedLists.set(listType, list)
+  return list
+}
+
+// remove directories that no list depositing into this list's directory declares, keeping any that hold work which exists nowhere else
+function removeStaleDirectories (list) {
+  const declared = new Set()
+  for (const listType of LIST_TYPES) {
+    const other = loadList(listType)
+    if (!other || path.resolve(other.dir) !== path.resolve(list.dir)) continue // both lists share fallback_dependencies by default, so neither may treat the other's repos as stale
+    for (const key of Object.keys(other.repos)) declared.add(key.split(':')[0])
+  }
+  const directories = fs.readdirSync(list.dir, { withFileTypes: true }).filter(dirent => dirent.isDirectory()).map(dirent => dirent.name)
+  let removed = 0
+  for (const name of directories) {
+    if (declared.has(name)) continue
+    const dir = list.dir + '/' + name
+    if (fs.existsSync(dir + '/.git')) {
+      const work = localWork(dir)
+      if (work.length > 0) {
+        logger.error(`Not removing stale directory ${dir} because it has ${listOf(work)}. Remove it by hand once that work is safe.`)
+        continue
+      }
+    }
+    fs.rmSync(path.resolve(dir), { recursive: true, force: true })
+    removed++
+  }
+  if (removed > 0) logger.log('Removed stale directories from ' + list.dir)
 }
 
 async function processList (listType) {
-  let reposFile = {}
-  if (!pkg[listType] || (!pkg[listType].repos && !pkg[listType].reposFile)) return // do nothing if these entries in package.json aren't there
-  if (!pkg[listType].repos) pkg[listType].repos = {}
-  if (pkg[listType].reposFile) {
-    try {
-      reposFile = require(pkgPath + pkg[listType].reposFile)
-    } catch (e) {
-      logger.error('Could not load fallbackDependencies.reposFile.')
-      logger.error(e)
-    }
-  }
-  pkg[listType].repos = {
-    ...pkg[listType].repos,
-    ...reposFile
-  }
-  if (process.env.FALLBACK_DEPENDENCIES_PREFERRED_WILDCARD || pkg[listType].preferredWildcard) {
-    const preferredWildcard = process.env.FALLBACK_DEPENDENCIES_PREFERRED_WILDCARD ? process.env.FALLBACK_DEPENDENCIES_PREFERRED_WILDCARD : pkg[listType].preferredWildcard
-    for (const key in pkg[listType].repos) {
-      const specs = pkg[listType].repos[key]
-      for (let i = 0; i < specs.length; i++) {
-        if (specs[i].includes(preferredWildcard)) {
-          const spec = specs[i]
-          specs.splice(i, 1)
-          specs.unshift(spec)
-          break
-        }
-      }
-    }
-  }
-  let fallbackDependenciesDir = 'fallback_dependencies'
-  if (pkg[listType].dir) fallbackDependenciesDir = pkg[listType].dir // set directory to deposit dependencies
+  const list = loadList(listType)
+  if (!list) return
   try {
-    fs.mkdirSync(pkgPath + fallbackDependenciesDir) // make the directory to deposit deps to
+    fs.mkdirSync(list.dir, { recursive: true }) // make the directory to deposit deps to
   } catch (e) {
-    if (e.code !== 'EEXIST') { // do nothing if it exists already
-      logger.error(e) // log the error if it erred for some other reason
-      process.exit(1)
-    }
+    logger.error(e)
+    process.exit(1)
   }
-  const rerunNpmCi = process.env.FALLBACK_DEPENDENCIES_RERUN_NPM_CI || pkg[listType].rerunNpmCi
+  const rerunNpmCi = settingEnabled('FALLBACK_DEPENDENCIES_RERUN_NPM_CI', list.config.rerunNpmCi)
   const entries = []
-  for (let dependency in pkg[listType].repos) {
-    const fullDep = dependency
-    const depFlags = dependency.split(':')
+  for (const [fullDep, fallbacks] of Object.entries(list.repos)) {
+    let dependency = fullDep
+    const depFlags = fullDep.split(':')
     if (depFlags.length > 1) {
       dependency = depFlags[0]
       if (listType === 'fallbackDependencies' || depFlags[1] === 'directOnly') {
@@ -662,14 +798,10 @@ async function processList (listType) {
         }
       }
     }
-    let fallbacks = pkg[listType].repos[fullDep]
-    if (!Array.isArray(fallbacks)) {
-      fallbacks = [fallbacks] // coerce to an array of one member if given a string
-    }
     entries.push({
       dependency,
       fallbacks,
-      targetDir: fallbackDependenciesDir + '/' + dependency
+      targetDir: list.dir + '/' + dependency
     })
   }
 
@@ -678,8 +810,16 @@ async function processList (listType) {
   const probeResults = await mapWithConcurrency(entries, DEFAULT_CONCURRENCY, entry => probeDependency(entry, deadHosts))
 
   // phase 2: apply updates, clones, and npm installs in declared order so output stays readable and deterministic
-  const failedDependencies = []
-  let failedToClone = 0
+  const failedToClone = []
+  const failedToInstall = []
+  const install = (targetDir, dependency, isGit) => {
+    if (!installDependencies(list, targetDir, dependency, isGit)) failedToInstall.push(dependency)
+  }
+  const reportFailure = (dependency, errors) => {
+    logger.error('Unable to resolve dependency ' + dependency + ' — all fallbacks failed to clone!\n')
+    for (const err of errors) logError(err)
+    failedToClone.push(dependency)
+  }
   for (const result of probeResults) {
     for (const line of result.logs) logger.log(line)
 
@@ -694,15 +834,12 @@ async function processList (listType) {
         git(['remote', 'set-url', result.remote, result.url], result.targetDir)
       }
       logger.log(result.message || ('Already up to date: ' + result.targetDir + ' from ' + result.url + ' is already up to date.'))
-      if (rerunNpmCi && !result.skipDeps) installDependencies(listType, result.targetDir, result.dependency, result.isGit)
+      if (rerunNpmCi && !result.skipDeps) install(result.targetDir, result.dependency, result.isGit)
       continue
     }
 
     if (result.status === 'failed') {
-      logger.error('Unable to resolve dependency ' + result.dependency + ' — all fallbacks failed to clone!\n')
-      for (const err of result.errors) logger.error(err)
-      failedDependencies.push(result.dependency)
-      failedToClone++
+      reportFailure(result.dependency, result.errors)
       continue
     }
 
@@ -718,56 +855,52 @@ async function processList (listType) {
           const resolved = preResolved
             ? result.resolved
             : await resolveGitSpec(spec, parsed, i < fallbacks.length - 1, deadHosts)
-          updated = fetchGitDependency({ raw: spec, ...resolved }, parsed, targetDir, fallbackDependenciesDir, dependency)
+          updated = fetchGitDependency({ raw: spec, ...resolved }, parsed, targetDir, list.dir, dependency)
           if (updated === 'skip') break // move on to next dep
         } else {
           const manifest = preResolved ? result.manifest : await pacote.manifest(spec, npmOpts)
           updated = await extractRegistryDependency({ raw: spec }, manifest, targetDir)
         }
         if (!updated && !rerunNpmCi) break // stop checking fallbacks
-        if (!skipDeps) installDependencies(listType, targetDir, dependency, parsed.type === 'git')
+        if (!skipDeps) install(targetDir, dependency, parsed.type === 'git')
         break // if it successfully fetches, skip trying the fallback
       } catch (e) {
         errors.push(e)
-        if (fallbacks.length === i + 1) {
-          logger.error('Unable to resolve dependency ' + dependency + ' — all fallbacks failed to clone!\n')
-          for (const err of errors) logger.error(err)
-          failedDependencies.push(dependency)
-          failedToClone++
-        } else {
-          logger.log('Trying fallback...')
+        // a problem with what is already on disk would be the same whichever fallback came next
+        if (e instanceof LocalStateError || fallbacks.length === i + 1) {
+          reportFailure(dependency, errors)
+          break
         }
+        logger.log('Trying fallback...')
       }
     }
   }
 
-  // remove stale directories from target directory
-  if (process.env.FALLBACK_DEPENDENCIES_REMOVE_STALE_DIRECTORIES || pkg[listType].removeStaleDirectories) {
-    const repoList = Object.keys(pkg[listType].repos).map(dep => dep.split(':')[0])
-    const files = fs.readdirSync(fallbackDependenciesDir, { withFileTypes: true })
-    const directories = files.filter(dirent => dirent.isDirectory()).map(dirent => dirent.name)
-    const reposToRemove = directories.filter(value => !repoList.includes(value))
-    if (reposToRemove.length > 0) {
-      for (const repo of reposToRemove) fs.rmSync(path.resolve(fallbackDependenciesDir + '/' + repo), { recursive: true, force: true })
-      logger.log('Removed stale directories from ' + fallbackDependenciesDir)
-    }
-  }
+  if (settingEnabled('FALLBACK_DEPENDENCIES_REMOVE_STALE_DIRECTORIES', list.config.removeStaleDirectories)) removeStaleDirectories(list)
 
-  // throw error message if any fallbacks failed to clone
-  if (failedToClone > 0) {
+  // fail the install if any dependency could not be fetched or installed, after every other dependency has had its turn
+  if (failedToClone.length > 0 || failedToInstall.length > 0) {
+    const total = Object.keys(list.repos).length
     logger.log('')
-    logger.error(`${failedToClone} out of ${Object.keys(pkg[listType].repos).length} dependencies failed to clone, including:`)
-    for (const dependency of failedDependencies) logger.error('  ' + dependency)
+    if (failedToClone.length > 0) {
+      logger.error(`${failedToClone.length} out of ${total} dependencies failed to clone, including:`)
+      for (const dependency of failedToClone) logger.error('  ' + dependency)
+    }
+    if (failedToInstall.length > 0) {
+      logger.error(`${failedToInstall.length} out of ${total} dependencies failed to install their own dependencies, including:`)
+      for (const dependency of failedToInstall) logger.error('  ' + dependency)
+    }
     process.exit(1)
   }
 }
 
 async function executeFallbackList (listTypes) {
   await assertGitWorks()
+  process.chdir(pkgPath) // every relative path in the config means a path inside the app, wherever npm happened to start this script
   for (const listType of listTypes) await processList(listType)
 }
 
-executeFallbackList(['fallbackDevDependencies', 'fallbackDependencies']).catch(e => {
-  logger.error(e)
+executeFallbackList(LIST_TYPES).catch(e => {
+  logError(e)
   process.exit(1)
 })

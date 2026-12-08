@@ -11,6 +11,14 @@ If you don't specify a version, the repo's default branch is used.
 
 When the version you name is a branch, the clone is left checked out on that branch so you can keep working in it, and subsequent runs will `git pull` it. When you name a tag, a commit id, or a semver range, the clone is checked out in a detached state at that exact commit, because those don't correspond to a branch that can move.
 
+If you check out a local branch of your own in a clone, one that isn't tracking a remote branch, the clone is left on it and a message tells you which version the spec wants instead.
+
+## Local work in fallback-dependencies is protected
+
+Clones are working copies you can commit in, so a clone is only deleted and cloned again when nothing in it would be lost. If a re-clone would destroy uncommitted changes to tracked files, stashed changes, or commits that aren't on any remote, the dependency is reported as a failure and the clone is left untouched for you to reconcile by hand. The same applies when a registry fallback would replace a git clone, and when stale directories are removed. Untracked files aren't protected, because build output and installed dependencies are untracked too.
+
+A problem with a clone that's already on disk, like a checkout blocked by uncommitted changes, fails that dependency straight away rather than moving on to its next fallback, since another fallback can't fix it.
+
 The following spec forms are supported:
 
 | Form | Example |
@@ -25,7 +33,11 @@ The transport you write is the transport that gets used, so an `ssh://` url will
 
 ## npm configuration
 
-Registry settings are read the same way npm reads them, from the global, user, and project `.npmrc` files, with anything npm exports to the install taking precedence. That covers `registry`, scoped registries such as `@scope:registry`, auth tokens, proxy settings, TLS options, and the shared npm cache, so a fallback-dependency fetched from a private registry authenticates exactly as `npm install` would. `${VAR}` references in `.npmrc` values are expanded.
+Registry settings are read the same way npm reads them, from the global, user, and project `.npmrc` files, with anything npm exports to the install taking precedence. That covers `registry`, scoped registries such as `@scope:registry`, auth tokens, proxy settings, TLS options, and npm's own package cache, so a fallback-dependency fetched from a private registry authenticates exactly as `npm install` would. `${VAR}` references in `.npmrc` values are expanded.
+
+## Environment variables
+
+Every `FALLBACK_DEPENDENCIES_*` variable that switches something on or off reads `false`, `0`, `no` and `off` as off, and anything else as on. When one is set, it overrides the matching package.json setting.
 
 ## Fetch devDependencies of your fallback-dependencies
 
@@ -51,6 +63,10 @@ To skip this, set the environment variable `FALLBACK_DEPENDENCIES_SKIP_PREPARE` 
 
 Packages fetched from the npm registry are not built, because published packages are already built. This matches npm.
 
+## Failures to install the dependencies of a fallback-dependency
+
+If `npm ci` or `npm install` fails inside a fallback-dependency, the remaining fallback-dependencies are still processed, and then the run exits with an error that names every dependency that failed to install.
+
 ## Run `npm ci` on already cloned repos
 
 To run `npm ci` on clones even if they already exist, set the environment variable `FALLBACK_DEPENDENCIES_RERUN_NPM_CI` to `true` or set `rerunNpmCi` in `fallbackDependencies` package.json config.
@@ -62,3 +78,5 @@ To include additional arguments to pass to the `npm ci` command, set the environ
 ## Remove stale directories from dependency target folder
 
 To remove stale directories from the dependency target folder, set the environment variable `FALLBACK_DEPENDENCIES_REMOVE_STALE_DIRECTORIES` to `true` or set `removeStaleDirectories` in `fallbackDependencies` package.json config.
+
+When `fallbackDependencies` and `fallbackDevDependencies` deposit into the same folder, which they do by default, a directory declared by either list is not stale. A git clone holding uncommitted changes, stashes, or commits that aren't on any remote is never removed; it's reported instead.
