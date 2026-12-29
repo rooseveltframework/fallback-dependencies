@@ -20,6 +20,7 @@
 - Fixed `cafile` and uppercase `NPM_CONFIG_*` environment variables being ignored.
 - Fixed repeated attempts to connect to an unreachable host over SSH.
 - Fixed stack traces being logged when a git repo can't be reached.
+- Updated dependencies.
 
 ## 2.0.5
 
