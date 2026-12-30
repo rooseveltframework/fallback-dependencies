@@ -1,7 +1,7 @@
 {
   "name": "fallback-dependencies",
   "description": "📦 Add git repo dependencies to your Node.js app from a cascading list of fallback locations.",
-  "version": "2.0.5",
+  "version": "2.0.6",
   "author": "Roosevelt Framework Team <rooseveltframework@gmail.com>",
   "contributors": [
     {
@@ -36,12 +36,12 @@
     "USAGE.md"
   ],
   "engines": {
-    "node": ">=22.20.0"
+    "node": ">=22.22.2"
   },
   "dependencies": {
     "npm-package-arg": "14.0.0",
     "pacote": "22.0.2",
-    "roosevelt-logger": "2.0.1"
+    "roosevelt-logger": "2.0.2"
   },
   "devDependencies": {
     "standard": "17.1.2"

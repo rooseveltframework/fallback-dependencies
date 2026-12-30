@@ -1,3 +1,27 @@
+## 2.0.6
+
+- Added warnings that suggest the right name for misspelled settings, environment variables, and flags.
+- Fixed `removeStaleDirectories` deleting scoped dependencies, and deleting everything a `reposFile` declares when that file can't be read.
+- Fixed clones being deleted along with any local work in them when git can't read them or they have no remote.
+- Fixed commits made on a detached clone being dropped by the next run.
+- Fixed the app's own git remote being overwritten when running from a git hook, or when a clone's `.git` folder is damaged.
+- Fixed git remotes you added to a clone being overwritten, or failing the update when they can't be reached.
+- Fixed runs hanging instead of trying the next fallback when an SSH host can't be found.
+- Fixed credentials in git urls being logged.
+- Fixed `fallbackDependencies` being skipped when one of the `fallbackDevDependencies` fails.
+- Fixed a failed `npm ci`, `npm install`, or `prepare` build not being retried on the next run.
+- Fixed shorthand specs such as `github:org/repo` requiring SSH access when HTTPS works.
+- Fixed clones staying on the old branch when the default branch of their remote changes.
+- Fixed updating a clone to a branch that has the same name as a folder in the repo.
+- Fixed an incomplete clone being left behind when a fallback doesn't have the requested commit.
+- Fixed cloning into an existing empty folder.
+- Fixed crashes when a spec is not a string, and when a folder in the app's path has `node_modules` as part of its name.
+- Fixed `.npmrc` values being misread when they are single-quoted, `false`, `null`, or a date, or when they contain a comment or an escaped character.
+- Fixed `cafile` and uppercase `NPM_CONFIG_*` environment variables being ignored.
+- Fixed repeated attempts to connect to an unreachable host over SSH.
+- Fixed stack traces being logged when a git repo can't be reached.
+- Updated dependencies.
+
 ## 2.0.5
 
 - Fixed a bug which caused `npm ci`, `npm install`, or `prepare` build on a fallback-dependency to log the failure but return a 0 exit code. Now it fails the run with a non-zero exit code once every other fallback-dependency has been processed.

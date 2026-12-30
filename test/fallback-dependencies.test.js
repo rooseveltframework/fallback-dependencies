@@ -1,35 +1,30 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const { X509Certificate } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
-const { spawnSync } = require('node:child_process')
+const { rootCertificates } = require('node:tls')
+const { pathToFileURL } = require('node:url')
 const {
   addCommit,
+  commitLocally,
   createApp,
   createBranch,
   createRepo,
-  createSandbox,
   currentBranch,
-  fakeGitPath,
+  fakeCommand,
   git,
   gitUrl,
   installedVersion,
   isWindows,
   mirrorRepo,
-  removeSandbox,
   rewriteBranch,
-  run
+  run,
+  sandboxed,
+  setRepos
 } = require('./helpers')
 
-// standing in for git needs an executable Node will spawn without a shell, which rules out the .cmd a Windows stand-in would have to be; the logic these cover is not platform specific
-const skipShim = isWindows ? 'needs a git stand-in that Node can spawn without a shell' : false
-
-// give every test its own sandbox and tear it down afterwards, whether it passed or not
-function sandboxed (t) {
-  const sandbox = createSandbox()
-  t.after(() => removeSandbox(sandbox))
-  return sandbox
-}
+const skipShim = isWindows ? 'needs a stand-in for a command' : false
 
 // a repo with three versions: v1.0.0 tagged, v1.1.0 tagged, and an untagged v1.2.0 on main
 function versionedRepo (sandbox, name = 'dep') {
@@ -131,8 +126,7 @@ test('fetching git dependencies', async t => {
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
-    // ^1.0.0 matches the highest tagged version, not the untagged commit on main
-    assert.equal(installedVersion(path.join(app, 'lib/dep')), '1.1.0')
+    assert.equal(installedVersion(path.join(app, 'lib/dep')), '1.1.0', 'the highest tagged version should be used')
   })
 })
 
@@ -171,9 +165,7 @@ test('updating dependencies that are already present', async t => {
     const dep = path.join(app, 'lib/dep')
     fs.writeFileSync(path.join(dep, 'marker.txt'), 'still the same clone')
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = repo.url
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: repo.url })
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
@@ -190,9 +182,7 @@ test('updating dependencies that are already present', async t => {
     const dep = path.join(app, 'lib/dep')
     fs.writeFileSync(path.join(dep, 'marker.txt'), 'still the same clone')
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = `${repo.url}#v1.0.0`
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: `${repo.url}#v1.0.0` })
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
@@ -208,21 +198,18 @@ test('updating dependencies that are already present', async t => {
     run(app)
     const dep = path.join(app, 'lib/dep')
 
-    // re-tag v1.0.0 on the remote to point at main and add a v1.3.0 tag
+    // move v1.0.0 on the remote and add a v1.3.0 tag
     git(['tag', '-f', 'v1.0.0', 'main'], repo.work)
     git(['push', '-q', '--force', '--tags', repo.bare], repo.work)
     addCommit(repo, { 'package.json': { name: 'dep', version: '1.3.0' } }, { tag: 'v1.3.0' })
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = `${repo.url}#v1.3.0`
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: `${repo.url}#v1.3.0` })
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
     assert.equal(installedVersion(dep), '1.3.0')
   })
 
-  // running the script twice with nothing changed upstream must not touch the clone
   for (const [label, spec] of [['no committish', ''], ['a branch', '#main'], ['a tag', '#v1.0.0'], ['a semver range', '#semver:^1.0.0']]) {
     await t.test(`leaves an up to date clone alone when the spec names ${label}`, t => {
       const sandbox = sandboxed(t)
@@ -266,7 +253,7 @@ test('updating dependencies that are already present', async t => {
     const dep = path.join(app, 'lib/dep')
     fs.writeFileSync(path.join(dep, 'marker.txt'), 'must survive an update')
 
-    addCommit(repo, { 'package.json': { name: 'dep', version: '1.4.0' } }) // move the branch so the resolved commit no longer matches
+    addCommit(repo, { 'package.json': { name: 'dep', version: '1.4.0' } })
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
@@ -276,20 +263,21 @@ test('updating dependencies that are already present', async t => {
     assert.ok(fs.existsSync(path.join(dep, 'marker.txt')), 'the clone should have been reused')
   })
 
-  await t.test('reclones a clone whose git remote has been removed', t => {
+  await t.test('restores the git remote of a clone that has lost it without touching local commits', t => {
     const sandbox = sandboxed(t)
     const repo = versionedRepo(sandbox)
-    const app = createApp(sandbox, { dir: 'lib', repos: { dep: `${repo.url}#main` } })
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
     run(app)
     const dep = path.join(app, 'lib/dep')
     git(['remote', 'remove', 'origin'], dep)
-    fs.writeFileSync(path.join(dep, 'marker.txt'), 'should not survive')
+    const commit = commitLocally(dep)
 
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
     assert.match(result.output, /has no git remote/)
-    assert.ok(!fs.existsSync(path.join(dep, 'marker.txt')), 'a clone with no remote should be replaced')
+    assert.equal(git(['remote', 'get-url', 'origin'], dep), pathToFileURL(repo.bare).href)
+    assert.equal(git(['rev-parse', 'HEAD'], dep), commit, 'local work must never be destroyed')
   })
 
   await t.test('reports a commit id that exists nowhere rather than claiming success', t => {
@@ -298,9 +286,7 @@ test('updating dependencies that are already present', async t => {
     const app = createApp(sandbox, { dir: 'lib', repos: { dep: `${repo.url}#main` } })
     run(app)
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = `${repo.url}#0000000000000000000000000000000000000001`
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: `${repo.url}#0000000000000000000000000000000000000001` })
     const result = run(app)
 
     assert.equal(result.status, 1)
@@ -314,13 +300,8 @@ test('updating dependencies that are already present', async t => {
     const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
     run(app)
     const dep = path.join(app, 'lib/dep')
-
-    git(['config', 'user.email', 'dev@example.com'], dep) // a developer commits inside the fallback dependency
-    git(['config', 'user.name', 'dev'], dep)
-    fs.writeFileSync(path.join(dep, 'FEATURE.txt'), 'unpushed local work')
-    git(['add', '-A'], dep)
-    git(['commit', '-q', '-m', 'local work'], dep)
-    addCommit(repo, { 'package.json': { name: 'dep', version: '1.4.0' } }) // and upstream moves too, so the two have diverged
+    commitLocally(dep)
+    addCommit(repo, { 'package.json': { name: 'dep', version: '1.4.0' } }) // the remote moves too, so the two have diverged
 
     const result = run(app)
 
@@ -335,12 +316,7 @@ test('updating dependencies that are already present', async t => {
     const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
     run(app)
     const dep = path.join(app, 'lib/dep')
-
-    git(['config', 'user.email', 'dev@example.com'], dep)
-    git(['config', 'user.name', 'dev'], dep)
-    fs.writeFileSync(path.join(dep, 'FEATURE.txt'), 'unpushed local work')
-    git(['add', '-A'], dep)
-    git(['commit', '-q', '-m', 'local work'], dep)
+    commitLocally(dep)
 
     const result = run(app)
 
@@ -358,9 +334,7 @@ test('updating dependencies that are already present', async t => {
     assert.equal(currentBranch(dep), null, 'a tag should start out detached')
     fs.writeFileSync(path.join(dep, 'marker.txt'), 'must survive')
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = repo.url // the tag pointed at the branch tip, so the commit does not change
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: repo.url }) // the tag pointed at the branch tip, so the commit does not change
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
@@ -390,9 +364,7 @@ test('updating dependencies that are already present', async t => {
     const dep = path.join(app, 'lib/dep')
     fs.writeFileSync(path.join(dep, 'marker.txt'), 'must survive a url change')
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = `${mirror.url}#main`
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: `${mirror.url}#main` })
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
@@ -411,9 +383,7 @@ test('updating dependencies that are already present', async t => {
 
     addCommit(repo, { 'package.json': { name: 'dep', version: '1.5.0' } })
     const mirror = mirrorRepo(sandbox, repo, 'mirror') // mirrored after the new commit, so it is ahead of what was cloned
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = `${mirror.url}#main`
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: `${mirror.url}#main` })
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
@@ -430,9 +400,7 @@ test('updating dependencies that are already present', async t => {
     run(app)
     fs.writeFileSync(path.join(app, 'lib/dep/marker.txt'), 'should not survive')
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = `${unrelated.url}#main`
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: `${unrelated.url}#main` })
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
@@ -463,29 +431,29 @@ test('updating dependencies that are already present', async t => {
     const app = createApp(sandbox, { dir: 'lib', repos: { dep: first.url } })
     run(app)
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = second.url
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: second.url })
     const result = run(app)
 
     assert.match(result.output, /a different git url was supplied/)
     assert.equal(installedVersion(path.join(app, 'lib/dep')), '9.0.0')
   })
 
-  await t.test('refuses to reclone over uncommitted changes when the remote rewrote its history', t => {
+  await t.test('refuses to reclone over uncommitted and stashed changes when the remote rewrote its history', t => {
     const sandbox = sandboxed(t)
     const repo = versionedRepo(sandbox)
     const app = createApp(sandbox, { dir: 'lib', repos: { dep: `${repo.url}#side` } })
     createBranch(repo, 'side', { 'package.json': { name: 'dep', version: '5.0.0' } })
     run(app)
     const dep = path.join(app, 'lib/dep')
+    fs.writeFileSync(path.join(dep, 'package.json'), 'an edit to stash')
+    git(['-c', 'user.email=dev@example.com', '-c', 'user.name=dev', 'stash', '-q'], dep)
     fs.writeFileSync(path.join(dep, 'package.json'), JSON.stringify({ name: 'dep', version: '5.0.0', edited: true }))
 
     rewriteBranch(repo, 'side', { 'package.json': { name: 'dep', version: '6.0.0' } })
     const result = run(app)
 
     assert.equal(result.status, 1, result.output)
-    assert.match(result.output, /would destroy its uncommitted changes/)
+    assert.match(result.output, /would destroy its uncommitted changes and stashed changes/)
     assert.equal(JSON.parse(fs.readFileSync(path.join(dep, 'package.json'), 'utf8')).edited, true, 'the uncommitted edit must survive')
   })
 
@@ -496,12 +464,8 @@ test('updating dependencies that are already present', async t => {
     createBranch(repo, 'side', { 'package.json': { name: 'dep', version: '5.0.0' } })
     run(app)
     const dep = path.join(app, 'lib/dep')
-    git(['config', 'user.email', 'dev@example.com'], dep)
-    git(['config', 'user.name', 'dev'], dep)
     git(['checkout', '-q', '-b', 'experiment'], dep)
-    fs.writeFileSync(path.join(dep, 'FEATURE.txt'), 'unpushed local work')
-    git(['add', '-A'], dep)
-    git(['commit', '-q', '-m', 'local work'], dep)
+    commitLocally(dep)
     git(['checkout', '-q', 'side'], dep)
 
     rewriteBranch(repo, 'side', { 'package.json': { name: 'dep', version: '6.0.0' } })
@@ -521,9 +485,7 @@ test('updating dependencies that are already present', async t => {
     run(app)
     const dep = path.join(app, 'lib/dep')
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = `${repo.url}#main`
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: `${repo.url}#main` })
     const result = run(app)
 
     assert.equal(result.status, 0, result.output)
@@ -540,13 +502,11 @@ test('updating dependencies that are already present', async t => {
     const originalUrl = git(['remote', 'get-url', 'origin'], dep)
     fs.writeFileSync(path.join(dep, 'package.json'), 'an edit that checking out main would overwrite') // blocks the checkout
 
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.dep = [`${repo.url}#main`, `${mirror.url}#main`]
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    setRepos(app, { dep: [`${repo.url}#main`, `${mirror.url}#main`] })
     const result = run(app)
 
     assert.equal(result.status, 1, result.output)
-    assert.match(result.output, /Could not update lib\/dep/)
+    assert.match(result.output, /switch main failed in lib\/dep: error: Your local changes/)
     assert.doesNotMatch(result.output, /Trying fallback/, 'another mirror cannot fix the clone itself')
     assert.equal(git(['remote', 'get-url', 'origin'], dep), originalUrl, 'the remote should not have been repointed at the next fallback')
     assert.equal(fs.readFileSync(path.join(dep, 'package.json'), 'utf8'), 'an edit that checking out main would overwrite')
@@ -579,6 +539,135 @@ test('updating dependencies that are already present', async t => {
     assert.match(result.output, /does not appear to be a git repo/)
     assert.ok(fs.existsSync(path.join(app, 'lib/dep/someones-work.txt')), 'a non-repo directory must be left alone')
   })
+
+  await t.test('clones into a target directory that is empty', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
+    fs.mkdirSync(path.join(app, 'lib/dep'), { recursive: true })
+
+    const result = run(app)
+
+    assert.equal(result.status, 0, result.output)
+    assert.equal(installedVersion(path.join(app, 'lib/dep')), '1.2.0')
+  })
+
+  await t.test('leaves remotes a developer added alone', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
+    run(app)
+    const dep = path.join(app, 'lib/dep')
+    git(['remote', 'add', 'alice', 'file:///nowhere/fork.git'], dep) // comes before origin and cannot be reached
+    addCommit(repo, { 'package.json': { name: 'dep', version: '1.3.0' } })
+
+    const result = run(app)
+
+    assert.equal(result.status, 0, result.output)
+    assert.equal(installedVersion(dep), '1.3.0')
+    assert.equal(git(['remote', 'get-url', 'alice'], dep), 'file:///nowhere/fork.git')
+  })
+
+  await t.test('switches to the new default branch when it changes on the remote', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
+    run(app)
+    createBranch(repo, 'develop', { 'package.json': { name: 'dep', version: '2.0.0' } })
+    git(['symbolic-ref', 'HEAD', 'refs/heads/develop'], repo.bare)
+
+    const result = run(app)
+
+    const dep = path.join(app, 'lib/dep')
+    assert.equal(result.status, 0, result.output)
+    assert.equal(currentBranch(dep), 'develop')
+    assert.equal(installedVersion(dep), '2.0.0')
+    assert.equal(git(['rev-parse', 'main'], dep), repo.commitIds.v12, 'the old branch should not have been moved')
+  })
+
+  await t.test('switches to a branch that has the same name as a folder', t => {
+    const sandbox = sandboxed(t)
+    const repo = createRepo(sandbox, 'dep', [
+      { files: { 'package.json': { name: 'dep', version: '1.0.0' }, 'docs/index.md': 'docs' } },
+      { files: { 'package.json': { name: 'dep', version: '2.0.0' } }, branch: 'docs' }
+    ])
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
+    run(app)
+
+    setRepos(app, { dep: `${repo.url}#docs` })
+    const result = run(app)
+
+    assert.equal(result.status, 0, result.output)
+    assert.equal(currentBranch(path.join(app, 'lib/dep')), 'docs')
+    assert.equal(installedVersion(path.join(app, 'lib/dep')), '2.0.0')
+  })
+
+  await t.test('switches a clone made with --single-branch to another branch', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    createBranch(repo, 'side', { 'package.json': { name: 'dep', version: '5.0.0' } })
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: `${repo.url}#side` } })
+    const dep = path.join(app, 'lib/dep')
+    git(['clone', '-q', '--single-branch', pathToFileURL(repo.bare).href, dep], sandbox)
+
+    const result = run(app)
+
+    assert.equal(result.status, 0, result.output)
+    assert.equal(currentBranch(dep), 'side')
+    assert.equal(installedVersion(dep), '5.0.0')
+  })
+
+  await t.test('leaves a clone alone when commits were made on a detached checkout', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: `${repo.url}#v1.0.0` } })
+    run(app)
+    const dep = path.join(app, 'lib/dep')
+    const commit = commitLocally(dep)
+
+    const result = run(app)
+
+    assert.equal(result.status, 0, result.output)
+    assert.match(result.output, /checked out on commits that are not on any branch/)
+    assert.equal(git(['rev-parse', 'HEAD'], dep), commit, 'local work must never be destroyed')
+  })
+
+  await t.test('does not delete a clone that git cannot read', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
+    run(app)
+    const dep = path.join(app, 'lib/dep')
+    fs.rmSync(path.join(dep, '.git/HEAD'))
+
+    const result = run(app)
+
+    assert.equal(result.status, 1, result.output)
+    assert.match(result.output, /failed in lib\/dep: fatal: not a git repository/)
+    assert.ok(fs.existsSync(path.join(dep, 'package.json')), 'the clone must survive')
+  })
+
+  await t.test('does not touch the repo the app itself is in', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
+    run(app)
+    const dep = path.join(app, 'lib/dep')
+    git(['init', '-q', '.'], app)
+    git(['remote', 'add', 'origin', 'https://example.com/app.git'], app)
+    addCommit(repo, { 'package.json': { name: 'dep', version: '1.3.0' } })
+
+    // a git hook exports the repo it runs in
+    const result = run(app, { GIT_DIR: path.join(app, '.git') })
+    assert.equal(result.status, 0, result.output)
+    assert.equal(installedVersion(dep), '1.3.0')
+    assert.equal(git(['remote', 'get-url', 'origin'], app), 'https://example.com/app.git')
+
+    // git looks for a repo in the parent folders of a broken clone
+    fs.rmSync(path.join(dep, '.git/HEAD'))
+    run(app)
+    assert.equal(git(['remote', 'get-url', 'origin'], app), 'https://example.com/app.git')
+  })
 })
 
 test('fallback behavior', async t => {
@@ -609,6 +698,111 @@ test('fallback behavior', async t => {
     assert.match(result.output, /dep/)
     assert.match(result.output, /a\.git/, 'should log the error from the first fallback')
     assert.match(result.output, /b\.git/, 'should log the error from the final fallback')
+    assert.doesNotMatch(result.output, /^ +at /m, 'should not log stack traces')
+  })
+
+  await t.test('does not log the credentials in a url', t => {
+    const sandbox = sandboxed(t)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: 'git+https://someone:s3cret@127.0.0.1:1/dep.git' } })
+
+    const result = run(app)
+
+    assert.equal(result.status, 1)
+    assert.match(result.output, /Could not resolve git\+https:\/\/127\.0\.0\.1:1\/dep\.git/)
+    assert.doesNotMatch(result.output, /s3cret/)
+  })
+
+  await t.test('leaves nothing behind when a repo does not have the commit, so another one can be used', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const mirror = mirrorRepo(sandbox, repo, 'mirror')
+    const commit = addCommit(repo, { 'package.json': { name: 'dep', version: '1.3.0' } }) // the mirror does not have this commit
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: `${mirror.url}#${commit}` } })
+    const dep = path.join(app, 'lib/dep')
+    assert.equal(run(app).status, 1)
+    assert.ok(!fs.existsSync(dep), 'a clone that could not be finished should have been removed')
+
+    setRepos(app, { dep: [`${mirror.url}#${commit}`, `${repo.url}#${commit}`] })
+    const result = run(app)
+
+    assert.equal(result.status, 0, result.output)
+    assert.equal(installedVersion(dep), '1.3.0')
+  })
+
+  await t.test('reports a dependency without a usable spec and fetches the others', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { broken: null, dep: repo.url } })
+
+    const result = run(app)
+
+    assert.equal(result.status, 1)
+    assert.match(result.output, /null is not a package spec/)
+    assert.ok(fs.existsSync(path.join(app, 'lib/dep/.git')))
+  })
+
+  await t.test('stops connecting to a host over ssh once it turns out to be unreachable', t => {
+    const sandbox = sandboxed(t)
+    const calls = path.join(sandbox, 'calls.txt')
+    const ssh = path.join(sandbox, 'ssh.js')
+    fs.writeFileSync(ssh, `require('node:fs').appendFileSync(${JSON.stringify(calls)}, '.'); console.error('Connection refused'); process.exitCode = 255`)
+    const repos = {}
+    for (let i = 0; i < 10; i++) repos[`dep${i}`] = [`git+ssh://git@example.com/dep${i}.git`, gitUrl(path.join(sandbox, 'missing.git'))]
+    const app = createApp(sandbox, { dir: 'lib', repos })
+
+    run(app, { GIT_SSH_COMMAND: `"${process.execPath}" "${ssh}"`, GIT_SSH_VARIANT: 'ssh' })
+
+    assert.equal(fs.readFileSync(calls, 'utf8').length, 6, 'only the connections made at the same time should be attempted')
+  })
+
+  await t.test('gives ssh a timeout unless the user has configured an ssh command', { skip: skipShim }, t => {
+    const sandbox = sandboxed(t)
+    const calls = path.join(sandbox, 'calls.txt')
+    const gitConfig = path.join(sandbox, 'gitconfig')
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: 'git+ssh://git@example.com/dep.git' } })
+    const env = { PATH: fakeCommand(sandbox, 'ssh', `#!/bin/sh\necho "$*" > '${calls}'\nexit 255\n`), GIT_CONFIG_GLOBAL: gitConfig, GIT_SSH_COMMAND: undefined }
+
+    run(app, env)
+    assert.match(fs.readFileSync(calls, 'utf8'), /-o ConnectTimeout=30 /)
+
+    fs.writeFileSync(gitConfig, '[core]\n\tsshCommand = ssh -o ConnectTimeout=5\n')
+    run(app, env)
+    assert.match(fs.readFileSync(calls, 'utf8'), /^-o ConnectTimeout=5 /)
+  })
+
+  // environment variables that make git use local folders in place of GitHub, over the transports that should work
+  function fakeGitHub (sandbox, working) {
+    const env = { GIT_CONFIG_COUNT: '2', GIT_CONFIG_GLOBAL: path.join(sandbox, 'gitconfig') } // a file that does not exist, so that a developer's own git config is not used
+    for (const [i, url] of ['https://github.com/', 'ssh://git@github.com/'].entries()) {
+      const folder = working.includes(url.split(':')[0]) ? 'remotes' : 'missing'
+      env[`GIT_CONFIG_KEY_${i}`] = `url.${pathToFileURL(path.join(sandbox, folder)).href}/.insteadOf`
+      env[`GIT_CONFIG_VALUE_${i}`] = url
+    }
+    return env
+  }
+
+  await t.test('fetches a host shorthand over https when it works', t => {
+    const sandbox = sandboxed(t)
+    versionedRepo(sandbox, 'org/dep')
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: 'github:org/dep' } })
+
+    const result = run(app, fakeGitHub(sandbox, ['https']))
+
+    assert.equal(result.status, 0, result.output)
+    assert.equal(git(['config', 'remote.origin.url'], path.join(app, 'lib/dep')), 'https://github.com/org/dep.git')
+  })
+
+  await t.test('fetches a host shorthand over ssh when https does not work and stays on it', t => {
+    const sandbox = sandboxed(t)
+    versionedRepo(sandbox, 'org/dep')
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: 'github:org/dep' } })
+
+    const first = run(app, fakeGitHub(sandbox, ['ssh']))
+    const second = run(app, fakeGitHub(sandbox, ['https', 'ssh']))
+
+    assert.equal(first.status, 0, first.output)
+    assert.match(second.output, /Already up to date/)
+    assert.equal(git(['config', 'remote.origin.url'], path.join(app, 'lib/dep')), 'ssh://git@github.com/org/dep.git')
   })
 
   await t.test('moves a preferred spec to the front of the list', t => {
@@ -701,16 +895,10 @@ test('fetching registry dependencies', async t => {
     const app = createApp(sandbox, { dir: 'lib', repos: { logger: repo.url } })
     run(app)
     const clone = path.join(app, 'lib/logger')
-    git(['config', 'user.email', 'dev@example.com'], clone)
-    git(['config', 'user.name', 'dev'], clone)
-    fs.writeFileSync(path.join(clone, 'FEATURE.txt'), 'unpushed local work')
-    git(['add', '-A'], clone)
-    git(['commit', '-q', '-m', 'local work'], clone)
+    commitLocally(clone)
 
-    // the git fallback is now unreachable, so the registry fallback is the one that gets used
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos.logger = [gitUrl(path.join(sandbox, 'missing.git')), 'roosevelt-logger@1.0.1']
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    // the git repo can no longer be reached, so the registry fallback gets used
+    setRepos(app, { logger: [gitUrl(path.join(sandbox, 'missing.git')), 'roosevelt-logger@1.0.1'] })
     const result = run(app)
 
     assert.equal(result.status, 1, result.output)
@@ -804,10 +992,7 @@ test('configuration', async t => {
     const sandbox = sandboxed(t)
     const prod = versionedRepo(sandbox, 'prod')
     const dev = versionedRepo(sandbox, 'devdep')
-    const app = createApp(sandbox, { repos: { prod: prod.url } })
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDevDependencies = { repos: { devdep: dev.url } }
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    const app = createApp(sandbox, { repos: { prod: prod.url } }, { extra: { fallbackDevDependencies: { repos: { devdep: dev.url } } } })
 
     const result = run(app, { FALLBACK_DEPENDENCIES_REMOVE_STALE_DIRECTORIES: 'true' })
 
@@ -820,15 +1005,49 @@ test('configuration', async t => {
     const sandbox = sandboxed(t)
     const repo = versionedRepo(sandbox)
     const app = createApp(sandbox, { dir: 'lib', removeStaleDirectories: true, repos: { dep: repo.url } })
-    const stale = path.join(app, 'lib/stale')
-    fs.mkdirSync(stale, { recursive: true })
-    git(['init', '-q', '.'], stale)
-    git(['-c', 'user.email=dev@example.com', '-c', 'user.name=dev', 'commit', '-q', '--allow-empty', '-m', 'local work'], stale)
+    const clones = ['lib/stale', 'lib/@org/stale']
+    for (const clone of clones) {
+      fs.mkdirSync(path.join(app, clone), { recursive: true })
+      git(['init', '-q', '.'], path.join(app, clone))
+      commitLocally(path.join(app, clone))
+    }
+    fs.mkdirSync(path.join(app, 'lib/broken/.git'), { recursive: true })
 
     const result = run(app)
 
-    assert.match(result.output, /Not removing stale directory lib\/stale/)
-    assert.ok(fs.existsSync(stale), 'a directory with local commits must survive')
+    for (const clone of clones) {
+      assert.ok(result.output.includes(`Not removing stale directory ${clone} because it has commits that are not on any remote`), result.output)
+      assert.ok(fs.existsSync(path.join(app, clone, 'FEATURE.txt')), 'local work must never be destroyed')
+    }
+    assert.match(result.output, /Not removing stale directory lib\/broken because git status/)
+    assert.ok(fs.existsSync(path.join(app, 'lib/broken')), 'a clone that git cannot read must survive')
+  })
+
+  await t.test('keeps a scoped dependency but not the rest of its scope when removing stale directories', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', removeStaleDirectories: true, repos: { '@org/dep': repo.url, '@org/stale': repo.url } })
+    run(app)
+
+    setRepos(app, { '@org/dep': repo.url })
+    run(app)
+
+    assert.ok(fs.existsSync(path.join(app, 'lib/@org/dep/.git')), 'the live dependency should have been kept')
+    assert.ok(!fs.existsSync(path.join(app, 'lib/@org/stale')), 'the stale directory should have been removed')
+  })
+
+  await t.test('removes no stale directories when the reposFile cannot be read', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', removeStaleDirectories: true, reposFile: 'fallback-dependencies.json' }, {
+      reposFile: { name: 'fallback-dependencies.json', contents: { dep: repo.url } }
+    })
+    run(app)
+    fs.writeFileSync(path.join(app, 'fallback-dependencies.json'), 'not json at all')
+
+    run(app)
+
+    assert.ok(fs.existsSync(path.join(app, 'lib/dep/.git')), 'a dependency that may still be declared should have been kept')
   })
 
   await t.test('reads false in an environment variable as off', t => {
@@ -849,11 +1068,22 @@ test('configuration', async t => {
     const elsewhere = path.join(sandbox, 'elsewhere')
     fs.mkdirSync(elsewhere)
 
-    const result = spawnSync(process.execPath, [path.join(app, 'node_modules', 'fallback-dependencies', 'fallback-dependencies.js')], { cwd: elsewhere, encoding: 'utf8' })
+    const result = run(app, {}, elsewhere)
 
-    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.equal(result.status, 0, result.output)
     assert.ok(fs.existsSync(path.join(app, 'lib/dep/.git')), 'the dependency should be cloned inside the app')
     assert.ok(!fs.existsSync(path.join(elsewhere, 'lib')), 'nothing should be written where the script happened to be started')
+  })
+
+  await t.test('works in a folder that has node_modules in its name', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } }, { name: 'my_node_modules_app' })
+
+    const result = run(app)
+
+    assert.equal(result.status, 0, result.output)
+    assert.ok(fs.existsSync(path.join(app, 'lib/dep/.git')))
   })
 
   await t.test('skips a directOnly dependency when invoked from another install', t => {
@@ -878,6 +1108,19 @@ test('configuration', async t => {
     assert.ok(fs.existsSync(path.join(app, 'lib/dep/.git')))
   })
 
+  await t.test('processes fallbackDependencies when one of the fallbackDevDependencies fails', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } }, {
+      extra: { fallbackDevDependencies: { dir: 'lib', repos: { missing: gitUrl(path.join(sandbox, 'missing.git')) } } }
+    })
+
+    const result = run(app)
+
+    assert.equal(result.status, 1)
+    assert.ok(fs.existsSync(path.join(app, 'lib/dep/.git')))
+  })
+
   await t.test('does nothing when no fallback dependencies are declared', t => {
     const sandbox = sandboxed(t)
     const app = createApp(sandbox, {})
@@ -888,13 +1131,54 @@ test('configuration', async t => {
   })
 })
 
+test('misspelled configuration', async t => {
+  await t.test('suggests what was probably meant', t => {
+    const sandbox = sandboxed(t)
+    const missing = gitUrl(path.join(sandbox, 'missing.git'))
+    const app = createApp(sandbox, {
+      dir: 'lib',
+      removeStaleDirectory: true,
+      repos: { 'one:directonly': missing, two: `${missing} --skip-deps` }
+    }, { extra: { fallbackDevDependancies: {} } })
+
+    const result = run(app, { FALLBACK_DEPENDENCIES_SKIP_PREPAR: 'true' })
+
+    for (const [misspelled, location, suggestion] of [
+      ['fallbackDevDependancies', 'package.json', 'fallbackDevDependencies'],
+      ['removeStaleDirectory', 'fallbackDependencies', 'removeStaleDirectories'],
+      ['directonly', '"one:directonly"', 'directOnly'],
+      ['--skip-deps', 'a spec for "two"', '-skip-deps'],
+      ['FALLBACK_DEPENDENCIES_SKIP_PREPAR', 'the environment', 'FALLBACK_DEPENDENCIES_SKIP_PREPARE']
+    ]) assert.ok(result.output.includes(`Unrecognized "${misspelled}" in ${location}. Did you mean "${suggestion}"?`), `${misspelled} was not reported:\n${result.output}`)
+  })
+
+  await t.test('says nothing about names that are spelled correctly or have nothing to do with this module', t => {
+    const sandbox = sandboxed(t)
+    const missing = gitUrl(path.join(sandbox, 'missing.git'))
+    const app = createApp(sandbox, {
+      '//': 'a comment',
+      dir: 'lib',
+      npmCiArgs: [],
+      preferredWildcard: 'missing',
+      removeStaleDirectories: false,
+      rerunNpmCi: false,
+      skipPrepare: false,
+      repos: { 'one:directOnly': `${missing} -skip-deps`, two: 'thing@>=1.0.0 <1.0.0' }
+    }, { extra: { dependencies: {}, devDependencies: {}, optionalDependencies: {}, peerDependencies: {}, bundleDependencies: [] } })
+
+    const result = run(app, { FALLBACK_DEPENDENCIES_SKIP_PREPARE: 'true', FALLBACK_LOCALE: 'en', npm_config_registry: 'http://127.0.0.1:1/' })
+
+    assert.doesNotMatch(result.output, /Did you mean/)
+  })
+})
+
 test('installing the dependencies of a dependency', async t => {
-  // a repo carrying a lockfile is the trigger for running npm ci inside a fetched dependency
-  function repoWithLockfile (sandbox, name = 'dep') {
-    return createRepo(sandbox, name, [{
+  // a lockfile is what makes npm ci run in a dependency
+  function repoWithLockfile (sandbox, scripts) {
+    return createRepo(sandbox, 'dep', [{
       files: {
-        'package.json': { name, version: '1.0.0' },
-        'package-lock.json': { name, lockfileVersion: 3, requires: true, packages: { '': { name, version: '1.0.0' } } }
+        'package.json': { name: 'dep', version: '1.0.0', scripts },
+        'package-lock.json': { name: 'dep', lockfileVersion: 3, requires: true, packages: { '': { name: 'dep', version: '1.0.0' } } }
       }
     }])
   }
@@ -952,6 +1236,21 @@ test('installing the dependencies of a dependency', async t => {
     assert.ok(fs.existsSync(path.join(app, 'lib/other/.git')), 'the remaining dependencies should still be fetched')
   })
 
+  await t.test('retries an install that failed on the next run', t => {
+    const sandbox = sandboxed(t)
+    const repo = repoWithLockfile(sandbox, { preinstall: 'node -e "require(\'fs\').readFileSync(\'../../allowed.txt\')"' }) // fails until the app has that file
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
+    assert.equal(run(app).status, 1)
+    fs.writeFileSync(path.join(app, 'allowed.txt'), '')
+
+    const retried = run(app)
+    const unchanged = run(app)
+
+    assert.equal(retried.status, 0, retried.output)
+    assert.match(retried.output, /Running npm ci on/)
+    assert.doesNotMatch(unchanged.output, /Running npm ci on/, 'an install that worked should not be repeated')
+  })
+
   await t.test('passes npmCiArgs through as a string or an array', t => {
     const sandbox = sandboxed(t)
     const repo = repoWithLockfile(sandbox)
@@ -965,6 +1264,17 @@ test('installing the dependencies of a dependency', async t => {
 })
 
 test('rejected specs', async t => {
+  await t.test('names the spec when no tag satisfies its semver range', t => {
+    const sandbox = sandboxed(t)
+    const repo = versionedRepo(sandbox)
+    const app = createApp(sandbox, { dir: 'lib', repos: { dep: `${repo.url}#semver:^9.0.0` } })
+
+    const result = run(app)
+
+    assert.equal(result.status, 1)
+    assert.match(result.output, /Could not resolve git\+file:.*dep\.git#semver:\^9\.0\.0: No matching version found/)
+  })
+
   await t.test('explains that the legacy -b syntax was removed', t => {
     const sandbox = sandboxed(t)
     const repo = versionedRepo(sandbox)
@@ -993,20 +1303,19 @@ test('the git sanity check', async t => {
     const sandbox = sandboxed(t)
     const repo = versionedRepo(sandbox)
     const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
-    // git with no arguments prints help and exits 1; anything else means git is not usable
-    const fakePath = fakeGitPath(sandbox, '#!/bin/sh\nexit 0\n')
+    const fakePath = fakeCommand(sandbox, 'git', '#!/bin/sh\nexit 0\n')
 
     const result = run(app, { PATH: fakePath, Path: fakePath })
 
     assert.equal(result.status, 1)
-    assert.match(result.output, /git process failed with code 0/)
+    assert.match(result.output, /Could not run git: git --version printed nothing/)
   })
 
   await t.test('fails when git is not installed at all', t => {
     const sandbox = sandboxed(t)
     const repo = versionedRepo(sandbox)
     const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
-    // an empty directory as the whole PATH, so spawning git raises ENOENT
+    // an empty directory as the whole PATH
     const emptyBin = path.join(sandbox, 'emptybin')
     fs.mkdirSync(emptyBin, { recursive: true })
 
@@ -1020,18 +1329,18 @@ test('the git sanity check', async t => {
     const sandbox = sandboxed(t)
     const repo = versionedRepo(sandbox)
     const app = createApp(sandbox, { dir: 'lib', repos: { dep: repo.url } })
-    // exec so the shell process is replaced by sleep and killing it actually reaps the sleep
-    const fakePath = fakeGitPath(sandbox, '#!/bin/sh\nexec sleep 30\n')
+    // exec replaces the shell with sleep, so that killing it ends the sleep
+    const fakePath = fakeCommand(sandbox, 'git', '#!/bin/sh\nexec sleep 30\n')
 
     const result = run(app, { PATH: fakePath, Path: fakePath })
 
     assert.equal(result.status, 1)
-    assert.match(result.output, /Process killed due to timeout/)
+    assert.match(result.output, /Could not run git: .*ETIMEDOUT/)
   })
 })
 
 test('npm configuration', async t => {
-  // a scoped registry is a good probe: npm never exports scoped registry config to lifecycle scripts, so honoring it proves the .npmrc itself was read
+  // npm does not export scoped registries to scripts, so a request to one shows that the .npmrc was read
   const unreachable = 'http://127.0.0.1:1/'
 
   await t.test('honors a scoped registry from a project .npmrc', t => {
@@ -1056,10 +1365,51 @@ test('npm configuration', async t => {
     assert.equal(result.status, 1)
     assert.match(result.output, /127\.0\.0\.1:1/, 'the environment variable reference should have been expanded')
   })
+
+  await t.test('reads npm settings from the environment in any case', t => {
+    const sandbox = sandboxed(t)
+    const app = createApp(sandbox, { dir: 'lib', repos: { thing: 'thing@1.0.0' } })
+
+    const result = run(app, { NPM_CONFIG_REGISTRY: unreachable, NPM_CONFIG_FETCH_RETRIES: '0' })
+
+    assert.match(result.output, /request to http:\/\/127\.0\.0\.1:1\/thing failed, reason/)
+  })
+
+  for (const [label, npmrc, expected = /request to http:\/\/127\.0\.0\.1:1\/@fdtest%2fthing failed, reason/] of [
+    ['a value in single quotes', `@fdtest:registry='${unreachable}'`],
+    ['a comment after a value', `@fdtest:registry=${unreachable} ; ours`],
+    ['an escaped semicolon', `@fdtest:registry=${unreachable}a\\;b/`, /request to http:\/\/127\.0\.0\.1:1\/a;b\/@fdtest%2fthing failed, reason/],
+    ['a setting that is turned off', `@fdtest:registry=${unreachable}\noffline=false`],
+    ['a setting that is null', `@fdtest:registry=${unreachable}\nproxy=null`],
+    ['a date', `@fdtest:registry=${unreachable}\nbefore=2026-01-01`]
+  ]) {
+    await t.test(`understands ${label} in .npmrc`, t => {
+      const sandbox = sandboxed(t)
+      const app = createApp(sandbox, { dir: 'lib', repos: { thing: '@fdtest/thing@1.0.0' } })
+      fs.writeFileSync(path.join(app, '.npmrc'), `${npmrc}\nfetch-retries=0\n`)
+
+      const result = run(app, { npm_config_cache: path.join(sandbox, 'npm-cache') }) // npm always exports this one
+
+      assert.match(result.output, expected)
+    })
+  }
+
+  await t.test('trusts only the certificates in the file that cafile names', t => {
+    const sandbox = sandboxed(t)
+    const app = createApp(sandbox, { dir: 'lib', repos: { logger: 'roosevelt-logger@1.0.1' } })
+    const unrelated = rootCertificates.find(certificate => new X509Certificate(certificate).subject.includes('C=HU')) // a certificate authority that the npm registry does not use
+    fs.writeFileSync(path.join(app, 'ca.pem'), unrelated)
+    fs.writeFileSync(path.join(app, '.npmrc'), 'cafile=ca.pem\nfetch-retries=0\n')
+
+    const result = run(app, { npm_config_cache: path.join(sandbox, 'npm-cache') }) // an empty cache, so that the registry has to be contacted
+
+    assert.equal(result.status, 1)
+    assert.match(result.output, /unable to get (?:local )?issuer certificate/)
+  })
 })
 
 test('building git dependencies', async t => {
-  // npm runs a git dependency's prepare script on install, which is how packages that ship from source get built
+  // a repo that is built by its prepare script
   function buildableRepo (sandbox) {
     return createRepo(sandbox, 'needsbuild', [{
       files: {
@@ -1149,7 +1499,7 @@ test('up-to-date detection performance paths', async t => {
     assert.equal(git(['rev-parse', 'HEAD'], dep), repo.commitIds.v11)
     assert.equal(currentBranch(dep), null)
 
-    // remove the bare remote so any attempt by pacote to resolve or temp-clone would fail
+    // remove the remote so that any attempt to use it fails
     fs.rmSync(repo.bare, { recursive: true, force: true })
     const second = run(app)
 
@@ -1164,7 +1514,7 @@ test('up-to-date detection performance paths', async t => {
 
     assert.equal(run(app).status, 0)
 
-    // point npm at an unreachable registry so any manifest request would fail
+    // point npm at an unreachable registry so that any request fails
     fs.writeFileSync(path.join(app, '.npmrc'), 'registry=http://127.0.0.1:1/\nfetch-retries=0\n')
     const second = run(app)
 
@@ -1190,13 +1540,11 @@ test('up-to-date detection performance paths', async t => {
 
     // advance moving, add fresh, and put an unreachable host ahead of every repo
     addCommit(moving, { 'package.json': { name: 'moving', version: '1.3.0' } })
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
-    pkg.fallbackDependencies.repos = {
+    setRepos(app, {
       unchanged: [`${dead}/unchanged.git#v1.0.0`, `${unchanged.url}#v1.0.0`],
       moving: [`${dead}/moving.git#main`, `${moving.url}#main`],
       fresh: [`${dead}/fresh.git#v1.1.0`, `${fresh.url}#v1.1.0`]
-    }
-    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify(pkg, null, 2))
+    })
 
     const result = run(app)
 
@@ -1216,8 +1564,8 @@ test('up-to-date detection performance paths', async t => {
 
     const result = run(app)
 
-    // the first fallback marks the host dead; the last one must still be tried for itself rather than failing with the cached error from first.git
+    // git's own error for the last fallback shows that it was tried
     assert.equal(result.status, 1, result.output)
-    assert.match(result.output, /last\.git/)
+    assert.match(result.output, /unable to access 'http:\/\/127\.0\.0\.1:1\/last\.git/)
   })
 })
