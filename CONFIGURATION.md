@@ -31,7 +31,7 @@ An SSH host that doesn't respond within 30 seconds is given up on, and the next 
 
 Clones are working copies you can commit in, so a clone is only deleted and cloned again when nothing in it would be lost. If a re-clone would destroy uncommitted changes to tracked files, stashed changes, or commits that aren't on any remote, the dependency is reported as a failure and the clone is left untouched for you to reconcile by hand. The same applies when a registry fallback would replace a git clone, when stale directories are removed, and when git can't read the clone. Untracked files aren't protected, because build output and installed dependencies are untracked too.
 
-A problem with a clone that's already on disk, like a checkout blocked by uncommitted changes, fails that dependency straight away rather than moving on to its next fallback, since another fallback can't fix it.
+A problem with a clone that's already on disk, like a checkout blocked by uncommitted changes, fails that dependency right away rather than moving on to its next fallback, since another fallback can't fix it.
 
 ## npm configuration
 
@@ -40,10 +40,6 @@ Registry settings are read the same way npm reads them, from the global, user, a
 ## Environment variables
 
 Every `FALLBACK_DEPENDENCIES_*` variable that switches something on or off reads `false`, `0`, `no` and `off` as off, and anything else as on. When one is set, it overrides the matching package.json setting.
-
-## Misspelled configuration
-
-A setting, environment variable, or flag that looks like a misspelling, such as `:directonly`, is reported with a suggestion of what was probably meant. It doesn't fail the run.
 
 ## Fetch devDependencies of your fallback-dependencies
 
